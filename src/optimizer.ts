@@ -83,6 +83,20 @@ export interface TrunkDeps {
    * archive id, or null. Absent: automatic compactions carry no recall reference.
    */
   archiveRange?: (agent: AgentLike, startSeq: number, endSeq: number) => Promise<string | null>
+  /**
+   * Skill seam (Plan S1, 2026-12-21): the first surface seq a compaction may
+   * start at — derived fresh per compaction, never stored (S3). `null` means
+   * no seam applies. A requested start before the seam is clamped onto it; a
+   * span that ends before the seam cannot compact (`null` returned → the
+   * caller refuses the cut). Absent: no seam protection.
+   */
+  seamClamp?: (agent: AgentLike, startSeq: number, endSeq: number) => number | null
+  /**
+   * Skill recall line (Plan R2+R3): names the skills a span folds (name +
+   * file path, never text copies), or null when the span folds none. The line
+   * is appended to the checkpoint after the recall footer.
+   */
+  skillLine?: (agent: AgentLike, startSeq: number, endSeq: number) => string | null
 }
 
 /** A shared-trunk request while its compaction runs. */
@@ -107,6 +121,12 @@ export interface OptimizedEngineLike {
    * patched summarize() appends its recall reference to the checkpoint text.
    */
   _acArchiveIds?: Record<string, string>
+  /**
+   * Skill recall line per session id for the next span checkpoint (one shot,
+   * Plan R2+R3): names the skills a folded span holds (name + file path, no
+   * text copies), appended after the recall footer. Consumed by summarize().
+   */
+  _acSkillLines?: Record<string, string>
   _acDeps?: TrunkDeps
   /** The unpatched methods, kept so re-patching never stacks wrappers. */
   _acOrig?: { summarize: SummarizeFn; compactRegion?: CompactRegionFn }
@@ -167,6 +187,14 @@ function takeArchiveId(engine: OptimizedEngineLike, sid: string | undefined): st
   return id
 }
 
+/** Take the one-shot skill recall line for a session's next span checkpoint (Plan R2+R3). */
+function takeSkillLine(engine: OptimizedEngineLike, sid: string | undefined): string | undefined {
+  if (!sid || !engine._acSkillLines) return undefined
+  const line = engine._acSkillLines[sid]
+  delete engine._acSkillLines[sid]
+  return line
+}
+
 export function patchEngine(engine: OptimizedEngineLike, deps?: TrunkDeps): boolean {
   if (!engine || typeof engine.summarize !== 'function') return false
   if (deps) engine._acDeps = deps
@@ -206,14 +234,19 @@ export function patchEngine(engine: OptimizedEngineLike, deps?: TrunkDeps): bool
       }
     }
     const archiveId = takeArchiveId(engine, sid)
+    const skillLine = takeSkillLine(engine, sid)
     const ext = engine._externalSummary
     if (sid && ext && typeof ext[sid] === 'string') {
       const text = ext[sid]
       delete ext[sid]
       // Same runtime shape as the stock summarizer (text summary + usage envelope);
       // the engine's frameSummary and size check still apply.
+      let out = archiveId ? withFooter(text, archiveId) : text
+      // Plan R3: der Skill-Vermerk steht HINTER dem Recall-Footer — wer den
+      // Checkpoint liest, sieht zuerst den Archive-Beleg und dann die Skills.
+      if (skillLine) out = out.replace(/\s+$/, '') + '\n\n' + skillLine
       return {
-        summary: [{ type: 'text', text: archiveId ? withFooter(text, archiveId) : text }],
+        summary: [{ type: 'text', text: out }],
         rawOutput: [],
         llmStreamCall: false,
         provider: 'agent',
@@ -221,12 +254,28 @@ export function patchEngine(engine: OptimizedEngineLike, deps?: TrunkDeps): bool
         maxTokens: 0,
       }
     }
-    return resultWithFooter(await orig.summarize(input, agent, signal), archiveId)
+    const result = resultWithFooter(await orig.summarize(input, agent, signal), archiveId)
+    if (skillLine && result && typeof result === 'object' && Array.isArray((result as { summary?: unknown }).summary)) {
+      const summary = [...(result as { summary: unknown[] }).summary]
+      let last = -1
+      for (let i = summary.length - 1; i >= 0; i--) {
+        const b = summary[i] as { type?: unknown; text?: unknown } | null
+        if (b && b.type === 'text' && typeof b.text === 'string') { last = i; break }
+      }
+      if (last < 0) summary.push({ type: 'text', text: skillLine })
+      else summary[last] = { ...(summary[last] as object), text: ((summary[last] as { text: string }).text.replace(/\s+$/, '')) + '\n\n' + skillLine }
+      return { ...(result as object), summary }
+    }
+    return result
   }
 
   if (orig.compactRegion) {
     const origCompact = orig.compactRegion
-    engine.compactRegion = async function (start: number, end: number, agent: AgentLike, signal?: AbortSignal) {
+    // Der Wrapper darf null liefern (Naht-Schutz: die Spanne endet vor der
+    // Naht, es wird nicht compactet). `CompactRegionFn` ist die Signatur des
+    // ORIGINALS; der Patch liefert eine kompatible, weitere Antwort.
+    type PatchedCompactRegionFn = (start: number, end: number, agent: AgentLike, signal?: AbortSignal) => Promise<CompactionResultLike | null>
+    engine.compactRegion = (async function (start: number, end: number, agent: AgentLike, signal?: AbortSignal): Promise<CompactionResultLike | null> {
       const d = engine._acDeps
       const session = agent ? (agent.session as (SessionLike & TrunkSessionLike) | undefined) : undefined
       if (!d || !session) return origCompact(start, end, agent, signal)
@@ -257,20 +306,54 @@ export function patchEngine(engine: OptimizedEngineLike, deps?: TrunkDeps): bool
         d.log('warn', '[context_compact] guard planning failed, compacting as requested: ' + message(e))
         return span(start, end)
       }
-      if (plan.kind === 'passthrough') return span(start, end)
-      try {
-        if (plan.kind === 'trunk') {
+      if (plan.kind === 'trunk') {
+        // S4 (Trunk vorgelagert): der geerbte Trunk ist die Trunk-Mechanik, die Naht
+        // (S1–S3) greift erst danach — sie wird nie ueber den Trunk gesetzt.
+        try {
           d.log('info', '[context_compact] ' + session.id + ' automatic compaction ' + start + '..' + end + ' turned into the shared trunk block ' + plan.startSeq + '..' + plan.endSeq)
           return await runTrunkCompaction(engine, agent, plan, signal)
+        } catch (e) {
+          if (signal?.aborted) throw e
+          d.log('warn', '[context_compact] ' + session.id + ' trunk-preserving compaction failed (' + message(e) + '); compacting the requested range ' + start + '..' + end + ' instead')
+          return span(start, end)
         }
-        d.log('info', '[context_compact] ' + session.id + ' automatic compaction clamped to start after the protected trunk: ' + plan.startSeq + '..' + end)
-        return await span(plan.startSeq, end)
+      }
+      // Der wirksame Start nach der Trunk-Entscheidung (clamp bei Trunk-Nachbarn).
+      const effStart = plan.kind === 'clamp' ? plan.startSeq : start
+      // Die Naht (Plan S1, 2026-12-21): ein Schnitt darf nicht VOR die Naht
+      // beginnen. Beide Pfade laufen durch diesen Wrapper (cutOf liefert den
+      // Schnitt, compactIfNeeded/selectCompactableRange den Notfall-Range),
+      // deshalb deckt der Clamp hier BEIDE. null heisst: die Spanne endet vor
+      // der Naht — dann wird NICHT compactet (die Naht bleibt heil); das ist
+      // der Schutz, den der Plan verlangt.
+      let effEnd = end
+      let clampedStart = effStart
+      if (d.seamClamp) {
+        try {
+          const c = d.seamClamp(agent, effStart, effEnd)
+          if (c === null) {
+            d.log('info', '[context_compact] ' + session.id + ' range ' + effStart + '..' + effEnd + ' lies before the skill seam; not compacting (seam protected)')
+            return null
+          }
+          clampedStart = c
+        } catch (e) {
+          d.log('warn', '[context_compact] ' + session.id + ' seam clamp failed (' + message(e) + '); compacting the requested range')
+        }
+      }
+      if (clampedStart !== effStart) {
+        d.log('info', '[context_compact] ' + session.id + ' compaction ' + effStart + '..' + effEnd + ' clamped to the skill seam: ' + clampedStart + '..' + effEnd)
+      }
+      try {
+        if (plan.kind === 'clamp') {
+          d.log('info', '[context_compact] ' + session.id + ' automatic compaction clamped to start after the protected trunk: ' + plan.startSeq + '..' + end)
+        }
+        return await span(clampedStart, effEnd)
       } catch (e) {
         if (signal?.aborted) throw e
         d.log('warn', '[context_compact] ' + session.id + ' trunk-preserving compaction failed (' + message(e) + '); compacting the requested range ' + start + '..' + end + ' instead')
         return span(start, end)
       }
-    }
+    }) as CompactRegionFn
   }
   engine.__ctxcOptimized = PATCH_VERSION
   return true

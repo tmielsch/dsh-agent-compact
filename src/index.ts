@@ -16,6 +16,8 @@ import { normText } from './normalize.js'
 import { CtxSurfaceService } from './ctx-surface.js'
 import { balancedAfterEach, prefixHits, resolveBoundaries, soleToolCall, spanText, systemHeadCount, tailCutPrice } from './boundary.js'
 import { offSystemHead } from './turns.js'
+import { deriveSeam, clampStartToSeam } from './seam.js'
+import { detectSkillReads, skillFooterLine } from './skills.js'
 import { markerTag } from './anchor.js'
 import { limitNudgeText, nudgeMode, zwischenfazitText } from './phase.js'
 import { boundaryCommandText, budgetSentence, judgeBudget, wouldOverflow, type BudgetPolicy, type BudgetReading } from './budget.js'
@@ -113,6 +115,31 @@ export function apply(ctx: Context, config: Config) {
       if (!nodes || si < 0 || ei < si) return null
       const archived = await archiveSpan(a, spillStore, nodes, si, ei)
       return archived ? spanArchiveId(spillRootOf(spillStore), String(archived.locator)) : null
+    },
+    // Die Naht (Plan S1, 2026-12-21): beide Pfade des Guards laufen durch den
+    // compactRegion-Wrapper (cutOf liefert den Schnitt, der Notfallpfad
+    // compactIfNeeded/selectCompactableRange den Range), deshalb deckt der
+    // Clamp hier beide. Null heisst: die Spanne endet vor der Naht — dann
+    // wird nicht compactet (die Naht bleibt heil, Plan G4).
+    seamClamp: (agent, startSeq, endSeq) => {
+      const a = agent as AgentWithSession
+      if (!a.session) return null
+      const seamSeq = seamSeqOf(a.session as SessionLike & TrunkSessionLike)
+      return clampStartToSeam(seamSeq, startSeq, endSeq)
+    },
+    // Recall-Footer fuer Skills (Plan R2+R3): nennt die Skills, die eine
+    // gefaltete Spanne enthaelt (Name + Dateipfad, keine Textkopien).
+    skillLine: (agent, startSeq, endSeq) => {
+      const a = agent as AgentWithSession
+      if (!a.session) return null
+      try {
+        const nodes = surfaceEvents(a.session as SessionLike & TrunkSessionLike)
+        const reads = detectSkillReads(nodes)
+        const inSpan = reads.filter((r) => r.seq >= startSeq && r.seq <= endSeq)
+        return skillFooterLine(inSpan)
+      } catch (e) {
+        return null
+      }
     },
   }
 
@@ -302,10 +329,8 @@ export function apply(ctx: Context, config: Config) {
   interface MeterNodeLike { seq?: unknown; tokens?: unknown }
   interface TokenMeterFullLike { measure(session: SessionLike): { nodes?: readonly MeterNodeLike[] } | null | undefined }
 
-  /** The turn table of a live session, read synchronously (the nudge provider must be sync). */
-  function turnTableOf(session: SessionLike & TrunkSessionLike): TurnTable | null {
-    const nodes = surfaceEvents(session)
-    if (!nodes.length) return null
+  /** Token je Surface-Seq aus dem Token-Meter (leer, wenn der Dienst fehlt). */
+  function tokensBySeqOf(session: SessionLike): Map<number, number> {
     const tokensBySeq = new Map<number, number>()
     const meter = ctx.get('tokenMeter') as TokenMeterFullLike | undefined
     if (meter && typeof meter.measure === 'function') {
@@ -319,6 +344,14 @@ export function apply(ctx: Context, config: Config) {
         /* sizes stay absent: rows report 0 tokens and the tool says so */
       }
     }
+    return tokensBySeq
+  }
+
+  /** The turn table of a live session, read synchronously (the nudge provider must be sync). */
+  function turnTableOf(session: SessionLike & TrunkSessionLike): TurnTable | null {
+    const nodes = surfaceEvents(session)
+    if (!nodes.length) return null
+    const tokensBySeq = tokensBySeqOf(session)
     const logEvents: TurnLogEvent[] = []
     if (typeof session.snapshotEvents === 'function') {
       try {
@@ -330,6 +363,25 @@ export function apply(ctx: Context, config: Config) {
       }
     }
     return buildTurnTable(logEvents, nodes.map((n) => ({ seq: n.seq, type: String(n.type ?? '') })), tokensBySeq)
+  }
+
+  /**
+   * Die hergeleitete Naht (Plan S1–S4, 2026-12-21): bei JEDER Compaction neu
+   * aus der Surface berechnet (S3: nie gespeichert), mit forkCut als S4 —
+   * bei einem Fork-Kind zählt nur der eigene Bereich. `null`, wenn keine Naht
+   * greift (keine Skill-Lesung im Fenster oder Trigger nicht erfüllt).
+   */
+  function seamSeqOf(session: SessionLike & TrunkSessionLike): number | null {
+    try {
+      const nodes = surfaceEvents(session)
+      if (!nodes.length) return null
+      const plan = deriveSeam(nodes, tokensBySeqOf(session), { forkCut: forkCut(session) })
+      return plan ? plan.seamSeq : null
+    } catch (e) {
+      /* die Naht ist Schutz, kein Zwang: ohne Meter oder bei einem Fehler
+         bleibt der Schnitt unveraendert, wie vor diesem Bau */
+      return null
+    }
   }
 
   /** The working-memory window: newest finished turns a compaction must not touch. */
@@ -484,6 +536,11 @@ export function apply(ctx: Context, config: Config) {
       // Kopf = alle `system/message`-Knoten am Anfang (dieselbe Zählung wie `systemHeadCount`).
       let headCount = 0
       while (headCount < nodes.length && String(nodes[headCount].type ?? '') === 'system/message') headCount++
+      // Die Naht (Plan S1, 2026-12-21): bei jedem Guard-Schnitt neu hergeleitet
+      // (S3), nie gespeichert. Ein Schnitt darf nicht VOR die Naht beginnen;
+      // endet die geplante Spanne vor der Naht, weicht dieser row auf die
+      // nächste Zeile aus (wie bei der Systemkopf-Falle oben).
+      const seamSeq = seamSeqOf(session)
       const rows = planRows(table, keepTurnsOf(), 1000)
       for (const row of rows) {
         const si = nodes.findIndex((n) => n.seq === row.startSeq)
@@ -495,7 +552,9 @@ export function apply(ctx: Context, config: Config) {
         } catch (e) {
           continue
         }
-        const startSeq = nodes[shifted].seq
+        const clamped = clampStartToSeam(seamSeq, nodes[shifted].seq, row.endSeq)
+        if (clamped === null) continue
+        const startSeq = nodes.find((n) => n.seq === clamped)?.seq ?? clamped
         // grossTokens dient nur dem Log (obere Schätzung); die echte Freigabe misst der Kern.
         return { startSeq, endSeq: row.endSeq, turns: row.k, grossTokens: row.grossTokens }
       }
@@ -886,6 +945,26 @@ export function apply(ctx: Context, config: Config) {
         ext[sid] = summaryText as string
       }
 
+      // Plan S1 im Werkzeug-Pfad: der Bereich darf nicht VOR die Naht
+      // beginnen. Liegt er davor, rutscht der Start auf die Naht (wie beim
+      // Systemkopf unten); endet die Spanne vor der Naht, wird der Schnitt
+      // abgelehnt — die Naht bleibt heil (Plan G4). Der Check steht VOR der
+      // Archivierung, damit Archiv und Checkpoint zum selben Bereich gehören.
+      if (!trunkPlan) {
+        const seamSeq = seamSeqOf(session)
+        const clamped = clampStartToSeam(seamSeq, startSeq, endSeq)
+        if (clamped === null) {
+          throw new Error('the requested span [' + startSeq + ',' + endSeq + '] ends before the skill seam; the seam protects the skills loaded in the warm-up. Compact a span that starts at or after the seam, or fold the whole warm-up including the skills with a span that reaches past it.')
+        }
+        if (clamped !== startSeq) {
+          const ci = nodes.findIndex((n) => n.seq === clamped)
+          if (ci >= 0 && ci <= ei) {
+            si = ci
+            startSeq = clamped
+          }
+        }
+      }
+
       // Span scope keeps its raw span in the session's spill archive here; the
       // trunk scope keeps it in the shared trunk archive (runTrunkCompaction).
       const spillStore = resolveService(agent, 'spillStore') as SpillStoreLike | undefined
@@ -905,6 +984,15 @@ export function apply(ctx: Context, config: Config) {
       }
       // One shot: the patched summarize() appends the recall reference to this checkpoint.
       if (recallId) (optimized._acArchiveIds ??= {})[sid] = recallId
+      // Plan R2+R3: der Skill-Vermerk fuer DIESE Spanne (Name + Pfad, keine
+      // Textkopien) — fuer den Werkzeug-Pfad, der den Checkpoint selbst
+      // schreibt. Der automatische Pfad bekommt seine Zeile im compactRegion-
+      // Wrapper aus trunkDeps.skillLine; hier wird nur der Werkzeug-Pfad
+      // bedient, weil er den Bereich selbst waehlt.
+      if (!trunkPlan) {
+        const skillLine = skillFooterLine(detectSkillReads(nodes).filter((r) => r.seq >= startSeq && r.seq <= endSeq))
+        if (skillLine) (optimized._acSkillLines ??= {})[sid] = skillLine
+      }
 
       // `undefined` marks "not yet compacted"; the catch below either retries
       // once (system-head case) or throws, so the read after the try block is
